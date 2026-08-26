@@ -1,277 +1,93 @@
-"""
-Day 3 — Build the End-to-End ML Pipeline
-
-WHAT THIS DOES:
-Takes the cleaned Adult Census Income data and builds a proper
-scikit-learn Pipeline + ColumnTransformer so preprocessing and
-modeling happen together.
-
-The key lesson:
-- preprocessing is fit ONLY on training data
-- test data is transformed using the already-fitted preprocessing
-- no preprocessing leakage
-- the entire workflow can be saved and reused as one object
-"""
-
+# day3_week3_pipeline.py
 import pandas as pd
-import numpy as np
-
-from sklearn.model_selection import train_test_split
-from sklearn.compose import ColumnTransformer
+from sklearn.model_selection import train_test_split, cross_val_score, KFold
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    accuracy_score,
-    roc_auc_score,
-    classification_report,
-)
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
 
+from data_loader import load_adult_income
+from preprocessing import clean_columns, handle_missing
+from feature_pipeline import FeatureEngineer, build_pipeline
 
-# ============================================================
-# 1. LOAD DATA
-# ============================================================
+df = load_adult_income()
+df = clean_columns(df)
+df = handle_missing(df)
 
-print("=" * 60)
-print("LOADING DATA")
-print("=" * 60)
-
-df = pd.read_csv("adult_income_raw.csv")
-
-print(f"Raw shape: {df.shape}")
-
-
-# ============================================================
-# 2. CLEAN TARGET + MISSING VALUES
-# ============================================================
-
-print("\n" + "=" * 60)
-print("CLEANING DATA")
-print("=" * 60)
-
-# Drop redundant education column.
-# education-num contains the same underlying information in
-# numerical form, so keeping both would duplicate the signal.
-df = df.drop(columns=["education"])
-
-# Drop fnlwgt because it is a census sampling weight rather
-# than a meaningful individual-level predictive feature.
-df = df.drop(columns=["fnlwgt"])
-
-# Replace disguised missing values with actual NaN.
-categorical_columns = df.select_dtypes(
-    include=["object", "category"]
-).columns
-
-for col in categorical_columns:
-    df[col] = df[col].replace("?", np.nan)
-
-# Convert target into binary:
-# <=50K  -> 0
-# >50K   -> 1
-df["income"] = (
-    df["income"]
-    .astype(str)
-    .str.strip()
-    .str.replace(".", "", regex=False)
-    .map({
-        "<=50K": 0,
-        ">50K": 1
-    })
-)
-
-# Separate features and target.
 X = df.drop(columns=["income"])
-y = df["income"]
-
-print(f"Cleaned shape: {df.shape}")
-print(f"Remaining missing values: {df.isnull().sum().sum()}")
-print(f"Positive class rate: {y.mean():.3f}")
-
-
-# ============================================================
-# 3. TRAIN / TEST SPLIT
-# ============================================================
-
-print("\n" + "=" * 60)
-print("TRAIN / TEST SPLIT")
-print("=" * 60)
+y = (df["income"] == ">50K").astype(int)
 
 X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    random_state=42,
-    stratify=y
+    X, y, test_size=0.2, random_state=42, stratify=y
 )
 
-print(f"Training rows: {len(X_train)}")
-print(f"Test rows:     {len(X_test)}")
+# Preview the engineered features directly, before they disappear
+# into the encoded pipeline output — worth SEEING what got created
+print("=" * 60)
+print("PREVIEW: ENGINEERED FEATURES")
+print("=" * 60)
+engineer = FeatureEngineer()
+X_train_engineered = engineer.fit_transform(X_train)
+print(X_train_engineered[["age", "age_bracket", "hours-per-week",
+                            "education-num", "hours_x_education"]].head(8))
 
+# Define column groups for the ColumnTransformer
+numeric_cols = ["age", "education-num", "capital-gain", "capital-loss",
+                 "hours-per-week", "hours_x_education"]
+cat_cols = X_train_engineered.select_dtypes(include=["object", "category"]).columns
+low_card_cols = [c for c in cat_cols if X_train_engineered[c].nunique() < 10]
+high_card_cols = [c for c in cat_cols if X_train_engineered[c].nunique() >= 10]
 
-# ============================================================
-# 4. IDENTIFY COLUMN TYPES
-# ============================================================
+print(f"\nNumeric columns: {numeric_cols}")
+print(f"Low-cardinality categoricals: {low_card_cols}")
+print(f"High-cardinality categoricals: {high_card_cols}")
 
-numeric_features = X.select_dtypes(
-    include=["int64", "float64"]
-).columns.tolist()
-
-categorical_features = X.select_dtypes(
-    include=["object", "category"]
-).columns.tolist()
-
-print("\nNumerical features:")
-print(numeric_features)
-
-print("\nCategorical features:")
-print(categorical_features)
-
-
-# ============================================================
-# 5. NUMERICAL PREPROCESSING
-# ============================================================
-
-numeric_pipeline = Pipeline(
-    steps=[
-        (
-            "imputer",
-            SimpleImputer(strategy="median")
-        ),
-        (
-            "scaler",
-            StandardScaler()
-        )
-    ]
-)
-
-
-# ============================================================
-# 6. CATEGORICAL PREPROCESSING
-# ============================================================
-
-categorical_pipeline = Pipeline(
-    steps=[
-        (
-            "imputer",
-            SimpleImputer(strategy="most_frequent")
-        ),
-        (
-            "onehot",
-            OneHotEncoder(
-                handle_unknown="ignore",
-                sparse_output=False
-            )
-        )
-    ]
-)
-
-
-# ============================================================
-# 7. COMBINE PREPROCESSING
-# ============================================================
-
-preprocessor = ColumnTransformer(
-    transformers=[
-        (
-            "num",
-            numeric_pipeline,
-            numeric_features
-        ),
-        (
-            "cat",
-            categorical_pipeline,
-            categorical_features
-        )
-    ]
-)
-
-
-# ============================================================
-# 8. BUILD COMPLETE MODEL PIPELINE
-# ============================================================
-
-model = LogisticRegression(
-    max_iter=1000,
-    random_state=42
-)
-
-pipeline = Pipeline(
-    steps=[
-        (
-            "preprocessing",
-            preprocessor
-        ),
-        (
-            "model",
-            model
-        )
-    ]
-)
-
-
-# ============================================================
-# 9. FIT PIPELINE
-# ============================================================
+pipeline = build_pipeline(low_card_cols, high_card_cols, numeric_cols)
 
 print("\n" + "=" * 60)
-print("FITTING COMPLETE PIPELINE")
+print("FULL PIPELINE: FIT + TRANSFORM CHECK")
 print("=" * 60)
-
-pipeline.fit(X_train, y_train)
-
-print("Pipeline fitted successfully.")
-
-
-# ============================================================
-# 10. EVALUATE
-# ============================================================
+X_train_final = pipeline.fit_transform(X_train)
+print(f"Final feature count after full pipeline: {X_train_final.shape[1]}")
 
 print("\n" + "=" * 60)
-print("MODEL EVALUATION")
+print("CROSS-VALIDATION — model attached to the SAME pipeline object")
 print("=" * 60)
+# The model becomes just one more step, chained onto preprocessing —
+# calling cross_val_score on THIS combined pipeline means every
+# fold refits feature engineering + encoding + scaling + model,
+# correctly, automatically, with zero manual leakage-prevention code
+full_model_pipeline = Pipeline(steps=[
+    ("feature_engineering", FeatureEngineer()),
+    ("preprocessing", pipeline.named_steps["preprocessing"]),
+    ("model", RandomForestClassifier(n_estimators=100, random_state=42)),
+])
 
-y_pred = pipeline.predict(X_test)
-y_prob = pipeline.predict_proba(X_test)[:, 1]
+kfold = KFold(n_splits=5, shuffle=True, random_state=42)
+scores = cross_val_score(full_model_pipeline, X_train, y_train, cv=kfold, scoring="accuracy")
+print(f"Cross-validated accuracy: {scores.mean():.4f} ± {scores.std():.4f}")
 
-accuracy = accuracy_score(y_test, y_pred)
-roc_auc = roc_auc_score(y_test, y_prob)
-
-print(f"Accuracy: {accuracy:.4f}")
-print(f"ROC-AUC:  {roc_auc:.4f}")
-
-print("\nClassification Report:")
-print(
-    classification_report(
-        y_test,
-        y_pred,
-        target_names=["<=50K", ">50K"]
-    )
-)
-
-
-# ============================================================
-# 11. CHECK PIPELINE STRUCTURE
-# ============================================================
-
+# Compare against the SAME model with NO engineered features, to
+# confirm the engineering actually helped rather than assuming it did
 print("\n" + "=" * 60)
-print("PIPELINE STRUCTURE")
+print("BASELINE CHECK: same model, WITHOUT engineered features")
 print("=" * 60)
+raw_numeric = ["age", "education-num", "capital-gain", "capital-loss", "hours-per-week"]
+raw_cat = X_train.select_dtypes(include=["object"]).columns
+raw_low_card = [c for c in raw_cat if X_train[c].nunique() < 10]
+raw_high_card = [c for c in raw_cat if X_train[c].nunique() >= 10]
 
-print(pipeline)
+baseline_preprocessor = ColumnTransformer(transformers=[
+    ("numeric", StandardScaler(), raw_numeric),
+    ("low_card_cat", OneHotEncoder(handle_unknown="ignore"), raw_low_card),
+    ("high_card_cat", OneHotEncoder(handle_unknown="ignore"), raw_high_card),
+], remainder="drop")
 
+baseline_pipeline = Pipeline(steps=[
+    ("preprocessing", baseline_preprocessor),
+    ("model", RandomForestClassifier(n_estimators=100, random_state=42)),
+])
 
-# ============================================================
-# 12. SAVE PIPELINE
-# ============================================================
-
-import joblib
-
-joblib.dump(
-    pipeline,
-    "adult_income_pipeline.pkl"
-)
-
-print("\nSaved complete pipeline as:")
-print("adult_income_pipeline.pkl")
+baseline_scores = cross_val_score(baseline_pipeline, X_train, y_train, cv=kfold, scoring="accuracy")
+print(f"Baseline (no engineered features): {baseline_scores.mean():.4f} ± {baseline_scores.std():.4f}")
+print(f"With engineered features:          {scores.mean():.4f} ± {scores.std():.4f}")
