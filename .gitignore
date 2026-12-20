@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .DS_Store
 adult_income_pipeline.pkl
+.DS_Store
+adult_income_pipeline.pkl
